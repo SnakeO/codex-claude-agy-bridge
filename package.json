@@ -1,11 +1,11 @@
 {
-  "name": "codex-claude-bridge",
-  "version": "0.1.0",
+  "name": "codex-claude-agy-bridge",
+  "version": "0.2.0",
   "private": true,
-  "description": "Codex plugin: two-way chat with the Claude Code sessions on your computer.",
+  "description": "Codex and Antigravity (agy) plugin: two-way chat with the Claude Code sessions on your computer.",
   "type": "module",
   "license": "MIT",
-  "repository": "github:SnakeO/codex-claude-bridge",
+  "repository": "github:SnakeO/codex-claude-agy-bridge",
   "engines": {
     "node": ">=20"
   },

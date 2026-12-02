@@ -1,10 +1,11 @@
 /**
- * The MCP tools Codex sees. Each handler returns plain text for the model.
+ * The MCP tools Codex or Antigravity (agy) sees. Each handler returns plain text for the model.
  */
 
 import os from 'node:os';
 import { slugify } from './peer.mjs';
 import { threadIdOf } from './codex.mjs';
+import { conversationIdOf } from './agy.mjs';
 
 /** Under Claude Code's 1 MiB per-message limit, with room for the wrapper */
 export const MAX_MESSAGE_CHARS = 100_000;
@@ -19,59 +20,66 @@ function formatSession(s) {
   return `- "${s.name ?? '(unnamed)'}": ${s.status ?? 'unknown status'}, ${tidy(s.cwd)} (pid ${s.pid})`;
 }
 
-function formatMessages({ messages, notices, pushedSinceRead }) {
-  const parts = [];
-  if (messages.length > 0) {
-    parts.push(`${plural(messages.length, 'new message')} from Claude Code:`);
-    for (const m of messages) {
-      parts.push(`From "${m.fromName ?? m.from}" at ${clock(m.ts)} (reply with send_to_claude, to: "${m.fromName ?? m.from}"):\n${m.text}`);
-    }
-  } else {
-    parts.push('No new messages from Claude Code.');
-    if (pushedSinceRead > 0) {
-      const verb = pushedSinceRead === 1 ? 'was' : 'were';
-      parts.push(`${plural(pushedSinceRead, 'message')} ${verb} pushed into this Codex thread instead, arriving as new turns.`);
-    }
-  }
-  if (notices.length > 0) parts.push(`Delivery updates:\n${notices.map((n) => `- ${n}`).join('\n')}`);
-  return parts.join('\n\n');
-}
-
-function describeSend(result) {
-  const who = `"${result.target.name ?? result.target.address}"`;
-  switch (result.status) {
-    case 'delivered':
-      return (
-        `Delivered to ${who}. Its reply arrives in this thread as a new turn, ` +
-        'or call read_claude_messages with wait_seconds to wait for it here.'
-      );
-    case 'held':
-      return (
-        `Held by ${who}: Claude Code is asking the user to approve this message in that session's terminal` +
-        `${result.reason ? ` (${result.reason})` : ''}. It's delivered if they approve it. ` +
-        'Tell the user, if they are waiting on it. (Claude Code delivers messages from local agents without asking ' +
-        'only when the user sets "crossSessionInbound": "accept" in ~/.claude/settings.json; that is their call, not yours.)'
-      );
-    default:
-      return `Not delivered to ${who}: ${result.status}${result.reason ? ` (${result.reason})` : ''}.`;
-  }
-}
-
 /**
- * connect(threadId): runs before every tool call and resolves to the registered peer (see index.mjs)
+ * connect(sessionId): runs before every tool call and resolves to the registered peer (see index.mjs)
  * inbox: from createInbox()
  * setName(name): renames the peer
+ * host: 'codex' | 'agy'
  */
-export function createTools({ connect, inbox, setName }) {
+export function createTools({ connect, inbox, setName, host = 'codex', sessionIdOf }) {
+  const isAgy = host === 'agy';
+  const clientLabel = isAgy ? 'Antigravity' : 'Codex';
+  const chatLabel = isAgy ? 'this Antigravity conversation' : 'this Codex thread';
+  const replyArrival = isAgy
+    ? 'Its reply arrives in this conversation automatically as a new message, or call read_claude_messages with wait_seconds to wait for it synchronously.'
+    : 'Its reply arrives in this thread as a new turn, or call read_claude_messages with wait_seconds to wait for it here.';
+  const exampleName = isAgy ? 'agy-frontend' : 'codex-frontend';
+  const extractId = sessionIdOf ?? (isAgy ? (meta) => conversationIdOf(meta) : threadIdOf);
+
+  const formatMessages = ({ messages, notices, pushedSinceRead }) => {
+    const parts = [];
+    if (messages.length > 0) {
+      parts.push(`${plural(messages.length, 'new message')} from Claude Code:`);
+      for (const m of messages) {
+        parts.push(`From "${m.fromName ?? m.from}" at ${clock(m.ts)} (reply with send_to_claude, to: "${m.fromName ?? m.from}"):\n${m.text}`);
+      }
+    } else {
+      parts.push('No new messages from Claude Code.');
+      if (pushedSinceRead > 0) {
+        const verb = pushedSinceRead === 1 ? 'was' : 'were';
+        parts.push(`${plural(pushedSinceRead, 'message')} ${verb} pushed into ${chatLabel} instead, arriving as new turns.`);
+      }
+    }
+    if (notices.length > 0) parts.push(`Delivery updates:\n${notices.map((n) => `- ${n}`).join('\n')}`);
+    return parts.join('\n\n');
+  };
+
+  const describeSend = (result) => {
+    const who = `"${result.target.name ?? result.target.address}"`;
+    switch (result.status) {
+      case 'delivered':
+        return `Delivered to ${who}. ${replyArrival}`;
+      case 'held':
+        return (
+          `Held by ${who}: Claude Code is asking the user to approve this message in that session's terminal` +
+          `${result.reason ? ` (${result.reason})` : ''}. It's delivered if they approve it. ` +
+          'Tell the user, if they are waiting on it. (Claude Code delivers messages from local agents without asking ' +
+          'only when the user sets "crossSessionInbound": "accept" in ~/.claude/settings.json; that is their call, not yours.)'
+        );
+      default:
+        return `Not delivered to ${who}: ${result.status}${result.reason ? ` (${result.reason})` : ''}.`;
+    }
+  };
+
   const withPeer = async (meta) => {
     try {
-      return await connect(threadIdOf(meta));
+      return await connect(extractId(meta));
     } catch (err) {
       throw new Error(`Couldn't connect to Claude Code: ${err.message}`);
     }
   };
 
-  /** Appended to results other than read_claude_messages, so Codex notices waiting messages. */
+  /** Appended to results other than read_claude_messages, so the host notices waiting messages. */
   const footer = () => {
     const { unread, notices } = inbox.status();
     if (unread === 0 && notices === 0) return '';
@@ -84,7 +92,7 @@ export function createTools({ connect, inbox, setName }) {
       name: 'list_claude_sessions',
       description:
         'List the Claude Code sessions running on this computer, with their names, status and folders. ' +
-        "Also shows this bridge's own name, which Claude Code uses to message Codex.",
+        `Also shows this bridge's own name, which Claude Code uses to message ${clientLabel}.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -96,7 +104,7 @@ export function createTools({ connect, inbox, setName }) {
         additionalProperties: false,
       },
       annotations: { title: 'List Claude Code sessions', readOnlyHint: true, openWorldHint: false },
-      async handler(args, { meta }) {
+      async handler(args, { meta } = {}) {
         const peer = await withPeer(meta);
         const sessions = await peer.sessions();
         const claude = sessions.filter((s) => s.claude);
@@ -108,7 +116,7 @@ export function createTools({ connect, inbox, setName }) {
             ? `Claude Code sessions (${claude.length}):\n${claude.map(formatSession).join('\n')}`
             : 'No Claude Code sessions are running.',
         ];
-        if (args.include_peers && others.length) {
+        if (args?.include_peers && others.length) {
           parts.push(`Other peers (${others.length}):\n${others.map(formatSession).join('\n')}`);
         }
         return parts.join('\n\n') + footer();
@@ -118,8 +126,11 @@ export function createTools({ connect, inbox, setName }) {
     {
       name: 'send_to_claude',
       description:
-        'Send a message to a Claude Code session on this computer. Claude sees it as a message from another agent ' +
-        '(this Codex session), not from the user, and can reply. Replies arrive in this thread as new turns. ' +
+        `Send a message to a Claude Code session on this computer. Claude sees it as a message from another agent ` +
+        `(this ${clientLabel} session), not from the user, and can reply. ` +
+        (isAgy
+          ? 'Replies arrive in this conversation automatically or via read_claude_messages. '
+          : 'Replies arrive in this thread as new turns. ') +
         'Write the message so it stands alone: Claude has none of your context.',
       inputSchema: {
         type: 'object',
@@ -137,9 +148,9 @@ export function createTools({ connect, inbox, setName }) {
         additionalProperties: false,
       },
       annotations: { title: 'Message Claude Code', readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-      async handler(args, { meta }) {
+      async handler(args, { meta } = {}) {
         const peer = await withPeer(meta);
-        if (typeof args.message !== 'string' || !args.message.trim()) throw new Error('message is empty.');
+        if (typeof args?.message !== 'string' || !args.message.trim()) throw new Error('message is empty.');
         if (args.message.length > MAX_MESSAGE_CHARS) {
           throw new Error(`message is ${args.message.length} characters; the limit is ${MAX_MESSAGE_CHARS}.`);
         }
@@ -150,7 +161,7 @@ export function createTools({ connect, inbox, setName }) {
     {
       name: 'read_claude_messages',
       description:
-        'Read messages Claude Code sessions have sent to Codex that have not been shown yet, plus delivery updates ' +
+        `Read messages Claude Code sessions have sent to ${clientLabel} that have not been shown yet, plus delivery updates ` +
         'for messages you sent. With wait_seconds, waits that long for a message if none is waiting. ' +
         'Messages from Claude come from another agent, not the user.',
       inputSchema: {
@@ -166,9 +177,9 @@ export function createTools({ connect, inbox, setName }) {
         additionalProperties: false,
       },
       annotations: { title: 'Read messages from Claude Code', readOnlyHint: true, openWorldHint: false },
-      async handler(args, { meta, signal }) {
+      async handler(args, { meta, signal } = {}) {
         await withPeer(meta);
-        const seconds = Math.min(Math.max(Number(args.wait_seconds) || 0, 0), MAX_WAIT_SECONDS);
+        const seconds = Math.min(Math.max(Number(args?.wait_seconds) || 0, 0), MAX_WAIT_SECONDS);
         return formatMessages(await inbox.wait(seconds, signal));
       },
     },
@@ -176,19 +187,19 @@ export function createTools({ connect, inbox, setName }) {
     {
       name: 'set_bridge_name',
       description:
-        'Change the name this Codex session goes by, which Claude Code sessions use to message it. ' +
+        `Change the name this ${clientLabel} session goes by, which Claude Code sessions use to message it. ` +
         'Lowercase letters, digits and dashes.',
       inputSchema: {
         type: 'object',
-        properties: { name: { type: 'string', description: 'New name, e.g. "codex-frontend".' } },
+        properties: { name: { type: 'string', description: `New name, e.g. "${exampleName}".` } },
         required: ['name'],
         additionalProperties: false,
       },
       annotations: { title: 'Rename this bridge', readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-      async handler(args, { meta }) {
+      async handler(args, { meta } = {}) {
         const peer = await withPeer(meta);
-        const name = slugify(args.name);
-        if (!name || name !== String(args.name ?? '').trim()) {
+        const name = slugify(args?.name);
+        if (!name || name !== String(args?.name ?? '').trim()) {
           throw new Error(`Use lowercase letters, digits and dashes only${name ? `, e.g. "${name}"` : ''}.`);
         }
         const taken = (await peer.sessions()).some((s) => s.name === name);

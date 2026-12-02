@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "claude-bridge": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/server/index.mjs"],
+      "env": {
+        "CLAUDE_BRIDGE_HOST": "agy"
+      }
+    }
+  }
+}
