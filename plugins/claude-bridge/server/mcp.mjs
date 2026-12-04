@@ -3,9 +3,9 @@
  * Small enough to ship without dependencies, since Codex installs plugins without running npm.
  */
 
-import readline from 'node:readline';
-
 const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const MAX_FRAME_BYTES = 1024 * 1024;
+const MAX_RUNNING_CALLS = 64;
 
 /**
  * tools: [{ name, description, inputSchema, annotations?, handler(args, { meta, signal }) -> string }]
@@ -15,14 +15,22 @@ export function createMcpServer({ name, version, instructions, tools, input = pr
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
   /** request id -> AbortController of a running tool call, for notifications/cancelled */
   const running = new Map();
+  let closed = false;
 
   const send = (message) => output.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
   const reply = (id, result) => send({ id, result });
   const fail = (id, code, message) => send({ id, error: { code, message } });
 
   async function callTool(id, params) {
+    if (running.has(id)) return fail(id, -32600, 'A request with this id is already running.');
+    if (running.size >= MAX_RUNNING_CALLS) return fail(id, -32000, 'Too many concurrent tool calls.');
     const tool = byName.get(params?.name);
     if (!tool) return fail(id, -32602, `Unknown tool: ${params?.name}`);
+    for (const [field, value] of [['arguments', params.arguments], ['_meta', params._meta]]) {
+      if (value !== undefined && (!value || typeof value !== 'object' || Array.isArray(value))) {
+        return fail(id, -32602, `${field} must be an object.`);
+      }
+    }
     const controller = new AbortController();
     running.set(id, controller);
     let result;
@@ -35,13 +43,18 @@ export function createMcpServer({ name, version, instructions, tools, input = pr
       running.delete(id);
     }
     // A cancelled request gets no response
-    if (!controller.signal.aborted) reply(id, result);
+    if (!controller.signal.aborted && !closed) reply(id, result);
   }
 
   function handle(message) {
-    if (!message || typeof message !== 'object' || typeof message.method !== 'string') return;
+    if (!message || Array.isArray(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
+      return fail(null, -32600, 'Invalid Request');
+    }
     const { id, method, params } = message;
     const isRequest = id !== undefined && id !== null;
+    if (isRequest && typeof id !== 'string' && typeof id !== 'number') return fail(null, -32600, 'Invalid request id.');
+    // tools/call notifications must never perform a side effect without a response id.
+    if (!isRequest && !method.startsWith('notifications/')) return;
     switch (method) {
       case 'initialize': {
         const requested = params?.protocolVersion;
@@ -73,8 +86,7 @@ export function createMcpServer({ name, version, instructions, tools, input = pr
     }
   }
 
-  const lines = readline.createInterface({ input, crlfDelay: Infinity });
-  lines.on('line', (line) => {
+  function handleLine(line) {
     if (!line.trim()) return;
     let message;
     try {
@@ -83,8 +95,48 @@ export function createMcpServer({ name, version, instructions, tools, input = pr
       return send({ id: null, error: { code: -32700, message: 'Parse error' } });
     }
     handle(message);
-  });
-  lines.on('close', () => onClose?.());
+  }
 
-  return { close: () => lines.close() };
+  // Bound unfinished lines too; readline buffers until a newline without a size limit.
+  let chunks = [];
+  let bytes = 0;
+  let dropping = false;
+  function onData(chunk) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const newline = buffer.indexOf(10, offset);
+      const end = newline === -1 ? buffer.length : newline;
+      const part = buffer.subarray(offset, end);
+      if (!dropping) {
+        bytes += part.length;
+        if (bytes > MAX_FRAME_BYTES) {
+          dropping = true;
+          chunks = [];
+          fail(null, -32600, 'Request exceeds the 1 MiB frame limit.');
+        } else chunks.push(part);
+      }
+      if (newline === -1) break;
+      if (!dropping) handleLine(Buffer.concat(chunks, bytes).toString('utf8'));
+      chunks = [];
+      bytes = 0;
+      dropping = false;
+      offset = newline + 1;
+    }
+  }
+  function close() {
+    if (closed) return;
+    closed = true;
+    input.removeListener('data', onData);
+    input.removeListener('end', close);
+    input.removeListener('error', close);
+    chunks = [];
+    for (const controller of running.values()) controller.abort();
+    onClose?.();
+  }
+  input.on('data', onData);
+  input.once('end', close);
+  input.once('error', close);
+
+  return { close };
 }

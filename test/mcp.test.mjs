@@ -106,3 +106,52 @@ test('calls onClose when input ends', async (t) => {
   h.input.end();
   await waitFor(() => h.isClosed(), { what: 'close' });
 });
+
+test('tool notifications and malformed arguments never invoke a handler', async (t) => {
+  let calls = 0;
+  const h = harness(t, [{ ...echo, handler: async () => { calls++; return 'called'; } }]);
+  h.send({ method: 'tools/call', params: { name: 'echo' } });
+  h.send({ id: 2, method: 'tools/call', params: { name: 'echo', arguments: 'invalid' } });
+  assert.equal((await h.response(2)).error.code, -32602);
+  assert.equal(calls, 0);
+});
+
+test('duplicate in-flight request IDs cannot run a second operation', async (t) => {
+  let calls = 0;
+  let release;
+  const h = harness(t, [{ ...echo, handler: async () => { calls++; return new Promise((r) => (release = r)); } }]);
+  h.send({ id: 1, method: 'tools/call', params: { name: 'echo' } });
+  h.send({ id: 1, method: 'tools/call', params: { name: 'echo' } });
+  assert.equal((await h.response(1)).error.code, -32600);
+  assert.equal(calls, 1);
+  release('done');
+});
+
+test('oversized unfinished frames are bounded and the next frame still works', async (t) => {
+  const h = harness(t, [echo]);
+  h.input.write('x'.repeat(1024 * 1024 + 1));
+  await waitFor(() => h.responses.some((r) => /frame limit/.test(r.error?.message || '')));
+  h.input.write('\n');
+  h.send({ id: 2, method: 'ping' });
+  assert.deepEqual((await h.response(2)).result, {});
+});
+
+test('split UTF-8 frames are decoded once complete', async (t) => {
+  const h = harness(t, [echo]);
+  const bytes = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { text: '😀' } } }) + '\n');
+  const split = bytes.indexOf(Buffer.from('😀')) + 1;
+  h.input.write(bytes.subarray(0, split));
+  h.input.write(bytes.subarray(split));
+  assert.equal((await h.response(1)).result.content[0].text, '😀|-');
+});
+
+test('closing the transport aborts pending readers and suppresses their replies', async (t) => {
+  let aborted = false;
+  const h = harness(t, [{ ...echo, handler: (args, { signal }) => new Promise((resolve) => {
+    signal.addEventListener('abort', () => { aborted = true; resolve('late'); });
+  }) }]);
+  h.send({ id: 1, method: 'tools/call', params: { name: 'echo' } });
+  h.input.end();
+  await waitFor(() => aborted);
+  assert.equal(h.responses.length, 0);
+});

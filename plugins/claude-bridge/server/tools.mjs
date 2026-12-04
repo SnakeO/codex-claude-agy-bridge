@@ -17,7 +17,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const clock = (ts) => new Date(ts).toLocaleTimeString('en-GB', { hour12: false });
 
 function formatSession(s) {
-  return `- "${s.name ?? '(unnamed)'}": ${s.status ?? 'unknown status'}, ${tidy(s.cwd)} (pid ${s.pid})`;
+  return `- ${JSON.stringify(s.name ?? '(unnamed)')}: ${s.status ?? 'unknown status'}, ${tidy(s.cwd)} (pid ${s.pid})\n  Address: ${s.address}`;
 }
 
 /**
@@ -36,12 +36,12 @@ export function createTools({ connect, inbox, setName, host = 'codex', sessionId
   const exampleName = isAgy ? 'agy-frontend' : 'codex-frontend';
   const extractId = sessionIdOf ?? (isAgy ? (meta) => conversationIdOf(meta) : threadIdOf);
 
-  const formatMessages = ({ messages, notices, pushedSinceRead }) => {
+  const formatMessages = ({ messages, notices, pushedSinceRead, pushing = 0, unconfirmed = 0 }) => {
     const parts = [];
     if (messages.length > 0) {
       parts.push(`${plural(messages.length, 'new message')} from Claude Code:`);
       for (const m of messages) {
-        parts.push(`From "${m.fromName ?? m.from}" at ${clock(m.ts)} (reply with send_to_claude, to: "${m.fromName ?? m.from}"):\n${m.text}`);
+        parts.push(`From ${JSON.stringify(m.fromName ?? m.from)} at ${clock(m.ts)} (reply with send_to_claude, to: ${JSON.stringify(m.from)}):\n${m.text}`);
       }
     } else {
       parts.push('No new messages from Claude Code.');
@@ -50,6 +50,8 @@ export function createTools({ connect, inbox, setName, host = 'codex', sessionId
         parts.push(`${plural(pushedSinceRead, 'message')} ${verb} pushed into ${chatLabel} instead, arriving as new turns.`);
       }
     }
+    if (pushing > 0) parts.push(`${plural(pushing, 'message')} still being queued into ${chatLabel}; delivery is not confirmed yet.`);
+    if (unconfirmed > 0) parts.push(`${plural(unconfirmed, 'message')} had an unconfirmed automatic push and may also be present in the conversation. Check before acting on them again.`);
     if (notices.length > 0) parts.push(`Delivery updates:\n${notices.map((n) => `- ${n}`).join('\n')}`);
     return parts.join('\n\n');
   };
@@ -58,7 +60,10 @@ export function createTools({ connect, inbox, setName, host = 'codex', sessionId
     const who = `"${result.target.name ?? result.target.address}"`;
     switch (result.status) {
       case 'delivered':
-        return `Delivered to ${who}. ${replyArrival}`;
+        return `Delivered to ${who} (receipt acknowledged; this does not mean it has been read or acted on). ${replyArrival}`;
+      case 'unconfirmed':
+        return `Delivery to ${who} is unconfirmed${result.reason ? `: ${result.reason}` : '.'} ` +
+          'The message may have arrived. Do not automatically resend it; check the destination before retrying.';
       case 'held':
         return (
           `Held by ${who}: Claude Code is asking the user to approve this message in that session's terminal` +
@@ -149,11 +154,12 @@ export function createTools({ connect, inbox, setName, host = 'codex', sessionId
       },
       annotations: { title: 'Message Claude Code', readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       async handler(args, { meta } = {}) {
-        const peer = await withPeer(meta);
+        if (typeof args?.to !== 'string' || !args.to.trim()) throw new Error('to must be a session name or uds: address.');
         if (typeof args?.message !== 'string' || !args.message.trim()) throw new Error('message is empty.');
         if (args.message.length > MAX_MESSAGE_CHARS) {
           throw new Error(`message is ${args.message.length} characters; the limit is ${MAX_MESSAGE_CHARS}.`);
         }
+        const peer = await withPeer(meta);
         return describeSend(await peer.send(args.to, args.message)) + footer();
       },
     },
@@ -178,6 +184,9 @@ export function createTools({ connect, inbox, setName, host = 'codex', sessionId
       },
       annotations: { title: 'Read messages from Claude Code', readOnlyHint: true, openWorldHint: false },
       async handler(args, { meta, signal } = {}) {
+        if (args?.wait_seconds !== undefined && (typeof args.wait_seconds !== 'number' || !Number.isFinite(args.wait_seconds) || args.wait_seconds < 0 || args.wait_seconds > MAX_WAIT_SECONDS)) {
+          throw new Error(`wait_seconds must be a finite number from 0 to ${MAX_WAIT_SECONDS}.`);
+        }
         await withPeer(meta);
         const seconds = Math.min(Math.max(Number(args?.wait_seconds) || 0, 0), MAX_WAIT_SECONDS);
         return formatMessages(await inbox.wait(seconds, signal));

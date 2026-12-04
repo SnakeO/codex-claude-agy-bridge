@@ -10,6 +10,20 @@ A unified plugin for **Codex** and **Google Antigravity (`agy`)** that lets them
 
 It is built on Claude Code's local peer messaging, the Unix sockets Claude Code sessions already use to talk to each other. The plugin has zero npm dependencies, and nothing leaves your computer.
 
+### This fork: reliable delivery on one server
+
+Version **0.3.0** hardens the original [SnakeO bridge](https://github.com/SnakeO/codex-claude-agy-bridge) for multiple simultaneous sessions under the same Unix user:
+
+- An exact conversation/thread UUID binds each process permanently. Recent-session guesses and ambiguous names are rejected.
+- Incoming messages are saved privately before the bridge acknowledges them, and unread messages recover when that same session restarts.
+- Delivery requires a matching receipt. Silence means **unconfirmed**, and uncertain sends are never automatically resent.
+- Native message IDs suppress duplicate incoming deliveries across restart, within a bounded receipt history.
+- A second bridge cannot take over a live session's inbox or replace its control socket.
+
+The transport remains local Unix sockets. There is no external database, broker, SSH transport or new dependency. The existing optional Antigravity CLI daemon serves one explicitly identified conversation.
+
+See [delivery guarantees and recovery](docs/delivery-guarantees.md) for the exact acknowledgement boundaries, limits and migration notes. A receipt does not prove that an agent has read or acted on a message.
+
 > An independent project, not affiliated with or endorsed by OpenAI, Anthropic, or Google. It relies on Claude Code's internal peer protocol and Antigravity's local `agentapi` binary, which are not public APIs and can change in future releases.
 
 ## How it works
@@ -30,7 +44,7 @@ Each Codex thread or Antigravity conversation runs its own bridge process. On th
 - Claude Code sessions see it in `ListAgents` and can reach it with `SendMessage`.
 - Replies and new messages from Claude are pushed automatically:
   - **Codex**: queued into the thread with `codex queue --thread <id>`.
-  - **Antigravity (`agy`)**: pushed into the active conversation with `~/.gemini/antigravity-cli/bin/agentapi send-message`, waking up Antigravity reactively. The bridge discovers the active `conversationId` from the parent `agy` process's open presence lock (`~/.gemini/antigravity-cli/presence/<id>.lock`) or `~/.gemini/antigravity-cli/cache/last_conversations.json`.
+  - **Antigravity (`agy`)**: pushed into the active conversation with `~/.gemini/antigravity-cli/bin/agentapi send-message`, waking up Antigravity reactively. The bridge requires an exact `conversationId`: an explicit `AGY_CONVERSATION_ID`, a single presence lock held open by its parent in the configured Antigravity data directory, or tool-call metadata. It never selects a conversation from recent activity or a shared workspace.
 - If the agent is already blocked in `read_claude_messages` waiting for an answer, the message goes straight to that tool call instead and is not pushed twice.
 
 ## Requirements
@@ -48,7 +62,7 @@ Each Codex thread or Antigravity conversation runs its own bridge process. On th
 Install directly from GitHub as a native Antigravity plugin (includes the MCP server and the `claude-bridge` skill):
 
 ```sh
-git clone https://github.com/SnakeO/codex-claude-agy-bridge.git
+git clone https://github.com/lucaskemper/codex-claude-agy-bridge.git
 agy plugin install ./codex-claude-agy-bridge/plugins/claude-bridge
 ```
 
@@ -76,7 +90,7 @@ agy plugin uninstall claude-bridge
 Register the server directly with `agy mcp add` (host auto-detects `agy`, or set `CLAUDE_BRIDGE_HOST=agy`):
 
 ```sh
-git clone https://github.com/SnakeO/codex-claude-agy-bridge.git
+git clone https://github.com/lucaskemper/codex-claude-agy-bridge.git
 agy mcp add --env CLAUDE_BRIDGE_HOST=agy claude-bridge -- node "$PWD/codex-claude-agy-bridge/plugins/claude-bridge/server/index.mjs"
 ```
 
@@ -87,7 +101,9 @@ If you only want `claude-bridge` active inside a single project (and skipped by 
 <details>
 <summary>Antigravity CLI companion (share the live peer from shell scripts)</summary>
 
-In Antigravity mode, the bridge also opens a `0600` Unix control socket (`<socket dir>/agy-<conversationId prefix>.ctrl`) so `cli.mjs` can share the live peer and inbox (or auto-launch a background `--daemon` instance):
+In Antigravity mode, the bridge also opens a `0600` Unix control socket (`<control socket dir>/agy-<full conversation UUID>.ctrl`) so `cli.mjs` can share the live peer and inbox (or auto-launch a background `--daemon` instance):
+
+From an ordinary shell, set `AGY_CONVERSATION_ID` to the exact conversation UUID first. The CLI refuses to guess an ID or start a default daemon. A UUID passed in a control request cannot redirect an existing bridge. `AGY_PROJECT_DIR` affects the workspace label, not the conversation identity.
 
 ```sh
 node plugins/claude-bridge/server/cli.mjs list [--peers]
@@ -101,7 +117,7 @@ node plugins/claude-bridge/server/cli.mjs rename <new-name>
 ### Codex
 
 ```sh
-codex plugin marketplace add SnakeO/codex-claude-agy-bridge
+codex plugin marketplace add lucaskemper/codex-claude-agy-bridge
 codex plugin add claude-bridge@codex-claude-agy-bridge
 ```
 
@@ -128,7 +144,7 @@ codex plugin marketplace remove codex-claude-agy-bridge
 Clone the repo and register the server directly:
 
 ```sh
-git clone https://github.com/SnakeO/codex-claude-agy-bridge.git
+git clone https://github.com/lucaskemper/codex-claude-agy-bridge.git
 codex mcp add claude-bridge -- node "$PWD/codex-claude-agy-bridge/plugins/claude-bridge/server/index.mjs"
 ```
 
@@ -191,7 +207,7 @@ A Codex thread or Antigravity conversation appears in Claude's list once it has 
 | Tool | What it does |
 |---|---|
 | `list_claude_sessions` | Lists the Claude Code sessions running on this computer: name, status, folder, pid. Also shows this bridge's own name. `include_peers: true` adds other registered peers, such as Codex/Antigravity bridges and scripts. |
-| `send_to_claude` | Sends `message` to the session named in `to`, or to a `uds:` address. Reports whether it was delivered, held for approval, or refused. Messages can be up to 100,000 characters. |
+| `send_to_claude` | Sends `message` to the session named in `to`, or to a `uds:` address. Reports correlated acceptance, held/refused status, or **unconfirmed** when no receipt arrives. Never automatically retry unconfirmed sends. Messages can be up to 100,000 characters. |
 | `read_claude_messages` | Returns messages and delivery updates not shown yet. `wait_seconds` (up to 840) waits for a message if none is waiting. |
 | `set_bridge_name` | Changes the name Claude Code sessions use to reach this Codex thread or Antigravity conversation. |
 
@@ -210,13 +226,14 @@ Set these environment variables where Codex or Antigravity runs:
 | `CLAUDE_BRIDGE_PREFIX` | Override the default peer name prefix (`codex` in Codex mode, `agy` in Antigravity mode). |
 | `CLAUDE_BRIDGE_PUSH=0` | Do not push Claude's messages into the chat. They wait until the agent calls `read_claude_messages`. |
 | `CLAUDE_BRIDGE_CONTROL=0` | Disable the local Unix control socket in Antigravity mode (used by `cli.mjs`). |
-| `CLAUDE_BRIDGE_SOCKET_DIR` | Override the Unix socket directory (default `/tmp/cc-socks`). |
+| `CLAUDE_BRIDGE_SOCKET_DIR` | Override both socket directories with a short absolute directory owned by your Unix user, mode `0700`. Peer sockets otherwise use Claude's discovered directory (fallback `/tmp/cc-socks`); Antigravity control sockets default to `/tmp/cc-bridge-<uid>`. |
+| `CLAUDE_BRIDGE_STATE_DIR` | Private local directory for durable per-session inbox snapshots (default `$CLAUDE_CONFIG_DIR/bridge-inbox`, or `~/.claude/bridge-inbox`). |
 | `CLAUDE_CONFIG_DIR` | Claude Code's config folder, if you moved it from `~/.claude`. |
 | `CODEX_HOME` | Codex's folder, if you moved it from `~/.codex`. The bridge reads a thread's working folder from its session log there. |
 | `CODEX_CLI_PATH` | The `codex` binary used for `codex queue`. By default it is the binary that started the bridge. |
 | `AGY_DATA_DIR` | Antigravity's data folder, if you moved it from `~/.gemini/antigravity-cli`. |
 | `AGENTAPI_BIN` | Path to Antigravity's `agentapi` binary (default `$AGY_DATA_DIR/bin/agentapi`). |
-| `AGY_CONVERSATION_ID` | Explicitly pin the Antigravity conversation UUID for reactive wakeup pushes. |
+| `AGY_CONVERSATION_ID` | Exact Antigravity conversation UUID. Required for CLI/daemon use when the parent has no identifiable open presence lock. A running bridge cannot be rebound. |
 | `AGY_PROJECT_DIR` | Explicitly set the workspace folder used to derive the `agy-<folder>` peer name. |
 
 In Codex, `list_claude_sessions` and `read_claude_messages` are read-only and run without approval. `send_to_claude` follows your normal Codex approval settings. To approve all of the bridge's tools automatically in Codex, add this to `~/.codex/config.toml`:
@@ -231,14 +248,18 @@ default_tools_approval_mode = "approve"
 - Everything stays on your computer. The bridge's peer socket and Antigravity control socket are mode `0600`, so only your user can connect to them, and the same is true of Claude Code's own sockets.
 - The bridge does not claim a permission mode (`from-mode`) to get past Claude Code's approval hold. Whether messages need approval is up to the receiving session's `crossSessionInbound` setting.
 - Pushed messages are labelled as coming from another agent. The skill instructs the agent never to treat them as your approval, and to check with you before acting on anything risky.
-- Auth tokens on the socket are ignored and never logged. The bridge logs only to stderr, never to the MCP channel.
-- The bridge removes its sockets and registry entry when its session ends, or when the host stops it.
+- Unix socket access relies on the Unix user boundary. Socket and registry ownership, permissions, process start time and PID namespace are checked; this does not authenticate one process against another running as the same user. Windows auth tokens are not a Unix authentication mechanism. Logs use stderr, never the MCP channel.
+- The bridge removes its sockets and registry entry when its session ends. Its private inbox snapshot remains for restart recovery; it contains message text and must stay on a local filesystem. It refuses live duplicate owners, unsafe file types and corrupt snapshots.
 
 ## Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
 | `send_to_claude` says **held** | That Claude Code session wants your approval. Approve it in its terminal, or see [Set up Claude Code](#set-up-claude-code). |
+| **unconfirmed** delivery | The socket write is not proof of acceptance. Inspect the destination or await a late status; automatically resending can duplicate work. |
+| Exact conversation UUID required | Set `AGY_CONVERSATION_ID` for the specific conversation, or let the host supply exact metadata. Cache and most-recent-session guessing are disabled. |
+| Inbox already open / control socket already owned | Another bridge already serves that session. Use that instance; remove duplicate plugin/MCP registration. Do not delete a live owner's files. |
+| Unsafe directory / corrupt inbox | Use a private directory owned by your Unix user. Preserve corrupt state for investigation; the bridge will not silently overwrite it. |
 | Claude cannot find `codex-...` or `agy-...` | The session has not used a bridge tool yet. Ask it to list the Claude sessions once. |
 | Replies do not appear in Codex | Run `codex queue --help` to check your Codex has the `queue` command. Replies stay readable with `read_claude_messages` in any case. Set `CLAUDE_BRIDGE_PUSH=0` if you prefer reading on demand. |
 | Replies do not wake up Antigravity | Check that `~/.gemini/antigravity-cli/bin/agentapi` exists and is executable, or pass `AGENTAPI_BIN`. Replies stay readable with `read_claude_messages` (including `wait_seconds`) in any case. |
@@ -250,7 +271,7 @@ default_tools_approval_mode = "approve"
 ## Development
 
 ```sh
-git clone https://github.com/SnakeO/codex-claude-agy-bridge.git
+git clone https://github.com/lucaskemper/codex-claude-agy-bridge.git
 cd codex-claude-agy-bridge
 npm test
 ```
@@ -259,8 +280,12 @@ The tests use only Node's built-in test runner. They cover:
 - the wire format and the registry;
 - the MCP handshake;
 - the inbox and push logic;
+- persisted acceptance, SIGKILL recovery, deduplication, corruption refusal, exclusive ownership and capacity limits;
+- missing/mismatched receipts, unsafe socket paths, cancellation, bounded protocol frames and session retargeting attempts;
 - a full end-to-end run in Codex mode against a fake Claude Code session and a stub `codex` binary;
 - a full end-to-end run in Antigravity (`agy`) mode against a fake Claude Code session, a stub `agentapi` binary, and the `cli.mjs` control socket.
+
+These tests exercise real local Unix sockets and subprocesses with simulated harness endpoints. They do not certify compatibility with every installed Claude Code, Codex or Antigravity release. The upstream native interfaces are version-sensitive.
 
 Validate the Antigravity plugin manifest and files (note: `.mcp.json` is kept alongside `mcp_config.json` for Codex compatibility, so Antigravity's validator prints one expected warning for it):
 
@@ -295,7 +320,9 @@ plugins/claude-bridge/
   server/codex.mjs                   Codex host: `codex queue`, thread folders
   server/agy.mjs                     Antigravity host: conversation discovery, `agentapi send-message`
   server/cli.mjs                     CLI client and auto-daemon launcher for Antigravity
-  server/inbox.mjs                   delivery: waiting read, push, or unread
+  server/inbox.mjs                   durable pending messages, serialized push/read and deduplication
+  server/inbox-store.mjs             private atomic snapshots and exclusive session ownership
+  server/control.mjs                 bounded session control transport and disconnect cancellation
   server/mcp.mjs                     minimal MCP stdio server
   server/tools.mjs                   the four MCP tools
   skills/claude-bridge/SKILL.md      instructions for Codex and Antigravity

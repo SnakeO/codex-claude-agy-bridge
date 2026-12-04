@@ -28,8 +28,8 @@ async function processInfo(pid, platform) {
     return { exe, cwd, command: cmdline };
   }
   const [exe, command, cwd] = await Promise.all([
-    execFileAsync('ps', ['-o', 'comm=', '-p', String(pid)]).then((r) => r.stdout.trim(), () => undefined),
-    execFileAsync('ps', ['-o', 'command=', '-p', String(pid)]).then((r) => r.stdout.trim(), () => ''),
+    execFileAsync('ps', ['-o', 'comm=', '-p', String(pid)], { timeout: 3000 }).then((r) => r.stdout.trim(), () => undefined),
+    execFileAsync('ps', ['-o', 'command=', '-p', String(pid)], { timeout: 3000 }).then((r) => r.stdout.trim(), () => ''),
     execFileAsync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { timeout: 3000 }).then(
       (r) => r.stdout.split('\n').find((l) => l.startsWith('n'))?.slice(1),
       () => undefined
@@ -60,8 +60,14 @@ export async function inspectHost({ ppid = process.ppid, platform = process.plat
 
 /** The thread id Codex attaches to each tool call. */
 export function threadIdOf(meta) {
-  const id = meta?.threadId ?? meta?.['x-codex-turn-metadata']?.thread_id;
-  return typeof id === 'string' && THREAD_ID_RE.test(id) ? id : undefined;
+  const supplied = [meta?.threadId, meta?.['x-codex-turn-metadata']?.thread_id].filter((id) => id !== undefined);
+  if (!supplied.length) return undefined;
+  if (supplied.some((id) => typeof id !== 'string' || !THREAD_ID_RE.test(id))) {
+    throw new Error('Invalid Codex threadId: expected an exact UUID.');
+  }
+  const ids = supplied.map((id) => id.toLowerCase());
+  if (new Set(ids).size !== 1) throw new Error('Conflicting Codex thread IDs in tool metadata.');
+  return ids[0];
 }
 
 async function readFirstLine(file, maxBytes = 4 * 1024 * 1024) {
@@ -124,14 +130,23 @@ export async function threadCwd(threadId, { env = process.env } = {}) {
 
 /** Queue `text` as the next user turn of a Codex thread. Rejects with Codex's error output. */
 export async function queueMessage(codexBin, threadId, text) {
+  const id = threadIdOf({ threadId });
+  if (!id) throw new Error('No exact Codex threadId supplied.');
+  if (typeof text !== 'string' || !text.trim() || text.includes('\0') || Buffer.byteLength(text) > MAX_PUSH_CHARS) {
+    throw new Error('Codex push text must be nonempty, NUL-free and at most 100,000 UTF-8 bytes; read it with read_claude_messages.');
+  }
   try {
-    await execFileAsync(codexBin, ['queue', '--thread', threadId, '--message', text], {
+    await execFileAsync(codexBin, ['queue', '--thread', id, '--message', text], {
       timeout: QUEUE_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,
     });
   } catch (err) {
-    const detail = String(err.stderr || err.message || err).trim().split('\n').slice(-3).join(' ');
-    throw new Error(`codex queue failed: ${detail}`);
+    const uncertain = Boolean(err.killed || err.signal || err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+    // execFile's error.message includes the entire command (and private message body).
+    const detail = String(err.stderr || err.code || 'command failed').trim().split('\n').slice(-3).join(' ').slice(0, 2000);
+    const error = new Error(`codex queue ${uncertain ? 'completion is unconfirmed' : 'failed'}: ${detail}`);
+    if (uncertain) error.deliveryUncertain = true;
+    throw error;
   }
 }
 
@@ -143,7 +158,7 @@ export function formatPush(messages) {
       return (
         `[Message from Claude Code session "${who}" - sent by another agent, not typed by the user]\n` +
         `${m.text}\n` +
-        `(To answer, call send_to_claude with to: "${m.fromName ?? m.from}".)`
+        `(To answer, call send_to_claude with to: ${JSON.stringify(m.from || who)}.)`
       );
     })
     .join('\n\n');

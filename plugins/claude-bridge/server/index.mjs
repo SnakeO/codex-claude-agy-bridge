@@ -12,10 +12,10 @@
  */
 
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
-import { createPeer, listSessions, slugify, uniqueName } from './peer.mjs';
+import { createPeer, listSessions, registryDirFor, slugify, uniqueName } from './peer.mjs';
 import { createMcpServer } from './mcp.mjs';
+import { createControlServer } from './control.mjs';
 import { createInbox } from './inbox.mjs';
 import { createTools } from './tools.mjs';
 import * as codex from './codex.mjs';
@@ -30,13 +30,14 @@ function readVersion() {
       // try next
     }
   }
-  return '0.2.0';
+  return '0.3.0';
 }
 
 async function resolveHost() {
   const explicit = (process.env.CLAUDE_BRIDGE_HOST || '').trim().toLowerCase();
   if (explicit === 'agy' || explicit === 'antigravity') return 'agy';
   if (explicit === 'codex') return 'codex';
+  if (explicit) throw new Error('CLAUDE_BRIDGE_HOST must be codex or agy.');
   if (process.argv.includes('--daemon')) return 'agy';
   if (
     process.env.AGY_CONVERSATION_ID ||
@@ -53,6 +54,8 @@ async function resolveHost() {
 }
 
 const VERSION = readVersion();
+// All bridge-owned sockets, state and logs are private even under a permissive host umask.
+process.umask(0o077);
 const HOST = await resolveHost();
 const IS_AGY = HOST === 'agy';
 const log = (...args) => console.error('[claude-bridge]', ...args);
@@ -75,7 +78,7 @@ const INSTRUCTIONS = IS_AGY
 
 const state = IS_AGY
   ? {
-      conversationId: process.env.AGY_CONVERSATION_ID || undefined,
+      conversationId: undefined,
       agentApiBin: undefined,
       projectDir: process.env.AGY_PROJECT_DIR || undefined,
     }
@@ -87,7 +90,8 @@ const state = IS_AGY
 let peer;
 let connecting;
 let controlServer;
-let controlSocketPath;
+let controlStarting;
+let boundSessionId;
 const hostPromise = IS_AGY ? agy.inspectHost() : codex.inspectHost();
 
 const inbox = createInbox({
@@ -96,11 +100,6 @@ const inbox = createInbox({
       ? null
       : IS_AGY
         ? async (messages) => {
-            if (!state.conversationId || !state.agentApiBin) {
-              const h = await hostPromise;
-              if (!state.conversationId && h.conversationId) state.conversationId = h.conversationId;
-              if (!state.agentApiBin && h.agentApiBin) state.agentApiBin = h.agentApiBin;
-            }
             if (!state.conversationId) {
               throw new Error('no Antigravity conversationId known yet; read with read_claude_messages');
             }
@@ -131,12 +130,30 @@ const describeStatus = (s) =>
  * Lazy registration keeps idle Codex threads and short-lived `agy -p` print runs out of
  * Claude Code's live session list until a bridge tool is actually used.
  */
-function connect(sessionId) {
-  if (IS_AGY) {
-    if (sessionId) state.conversationId = sessionId;
-  } else {
-    if (sessionId) state.threadId = sessionId;
+function bindSession(sessionId) {
+  if (!sessionId) {
+    throw new Error(IS_AGY
+      ? 'No exact Antigravity conversation is known. Set AGY_CONVERSATION_ID or provide conversationId metadata.'
+      : 'No exact Codex thread is known. This tool call must include threadId metadata.');
   }
+  // Both host adapters validate UUIDs before this point; never derive identity from cwd or activity.
+  if (boundSessionId && boundSessionId !== sessionId) {
+    throw new Error('This bridge is already bound to a different session. Start a separate bridge for that session.');
+  }
+  boundSessionId = sessionId;
+  if (IS_AGY) state.conversationId = sessionId;
+  else state.threadId = sessionId;
+}
+
+async function connect(sessionId) {
+  const host = await hostPromise;
+  if (IS_AGY && host.conversationId) {
+    if (sessionId && sessionId !== host.conversationId) {
+      throw new Error('Conversation metadata conflicts with the Antigravity host session.');
+    }
+    sessionId = host.conversationId;
+  }
+  bindSession(sessionId);
 
   connecting ??= (async () => {
     const prefix = process.env.CLAUDE_BRIDGE_PREFIX || (IS_AGY ? 'agy' : 'codex');
@@ -144,11 +161,8 @@ function connect(sessionId) {
     let fallbackId;
 
     if (IS_AGY) {
-      const h = await hostPromise;
+      const h = host;
       state.agentApiBin = h.agentApiBin;
-      if (!state.conversationId && h.conversationId) {
-        state.conversationId = h.conversationId;
-      }
       folder =
         state.projectDir ||
         (state.conversationId && (await agy.conversationCwd(state.agentApiBin, state.conversationId))) ||
@@ -157,7 +171,7 @@ function connect(sessionId) {
       state.projectDir = folder;
       fallbackId = state.conversationId;
     } else {
-      const { codexBin, projectDir } = await hostPromise;
+      const { codexBin, projectDir } = host;
       state.codexBin = codexBin;
       folder = (state.threadId && (await codex.threadCwd(state.threadId))) || projectDir;
       fallbackId = state.threadId;
@@ -167,6 +181,11 @@ function connect(sessionId) {
       ? `${prefix}-${slugify(path.basename(folder)) || 'session'}`
       : `${prefix}-${(fallbackId ?? String(process.pid)).slice(0, 8)}`;
 
+    const stateDir = process.env.CLAUDE_BRIDGE_STATE_DIR || path.join(registryDirFor(), '..', 'bridge-inbox');
+    // All AGY processes acquire these resources in the same order. A competing
+    // process must not retain the inbox while the eager MCP listener owns control.
+    if (IS_AGY && process.env.CLAUDE_BRIDGE_CONTROL !== '0') await startControlServer();
+    inbox.enablePersistence(path.join(stateDir, `${HOST}-${boundSessionId}.json`));
     peer = await createPeer({
       name: uniqueName(base, await listSessions({ excludePid: process.pid })),
       version: VERSION,
@@ -195,47 +214,26 @@ const toolsByName = new Map(tools.map((t) => [t.name, t]));
  * Start a local control socket (Antigravity mode) so `cli.mjs` can invoke tools on this live peer.
  */
 async function startControlServer() {
-  const h = await hostPromise;
-  const dir = agy.controlSocketDir(process.env);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  controlSocketPath = agy.controlSocketPathFor(state.conversationId || h.conversationId, process.env);
-  try {
-    fs.unlinkSync(controlSocketPath);
-  } catch {
-    // ignore
-  }
-
-  controlServer = net.createServer((conn) => {
-    let buf = '';
-    conn.setEncoding('utf8');
-    conn.on('data', (chunk) => {
-      buf += chunk;
-      const nl = buf.indexOf('\n');
-      if (nl === -1) return;
-      const line = buf.slice(0, nl);
-      buf = buf.slice(nl + 1);
-      (async () => {
-        try {
-          const req = JSON.parse(line);
-          if (req.conversationId) state.conversationId = req.conversationId;
-          if (req.cwd) state.projectDir = req.cwd;
-          const tool = toolsByName.get(req.tool);
-          if (!tool) throw new Error(`Unknown tool: ${req.tool}`);
-          const text = await tool.handler(req.args ?? {}, { meta: { conversationId: state.conversationId } });
-          conn.end(JSON.stringify({ ok: true, text }) + '\n');
-        } catch (err) {
-          conn.end(JSON.stringify({ ok: false, error: err?.message ?? String(err) }) + '\n');
-        }
-      })();
+  if (controlServer) return;
+  controlStarting ??= (async () => {
+    agy.ensureControlSocketDir(process.env);
+    const socketPath = agy.controlSocketPathFor(boundSessionId, process.env);
+    controlServer = await createControlServer({
+      socketPath,
+      handler: async (req, signal) => {
+        const requestedId = agy.validateConversationId(req.conversationId);
+        if (requestedId !== boundSessionId) throw new Error('Control request belongs to a different conversation.');
+        const tool = toolsByName.get(req.tool);
+        if (!tool) throw new Error(`Unknown tool: ${req.tool}`);
+        // cwd is a launch-time hint, never authority to retarget a live bridge.
+        return tool.handler(req.args ?? {}, { meta: { conversationId: requestedId }, signal });
+      },
     });
-    conn.on('error', () => {});
+  })().catch((err) => {
+    controlStarting = undefined;
+    throw err;
   });
-
-  await new Promise((resolve, reject) => {
-    controlServer.once('error', reject);
-    controlServer.listen(controlSocketPath, resolve);
-  });
-  fs.chmodSync(controlSocketPath, 0o600);
+  return controlStarting;
 }
 
 let shuttingDown = false;
@@ -246,21 +244,15 @@ function shutdown(code) {
   peer?.close();
   try {
     controlServer?.close();
-    if (controlSocketPath) fs.rmSync(controlSocketPath, { force: true });
   } catch {
     // ignore
   }
   process.exit(code);
 }
 process.on('exit', () => {
+  inbox.close();
   peer?.close();
-  if (controlSocketPath) {
-    try {
-      fs.rmSync(controlSocketPath, { force: true });
-    } catch {
-      // ignore
-    }
-  }
+  controlServer?.close();
 });
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => shutdown(0));
 process.on('uncaughtException', (err) => {
@@ -271,11 +263,14 @@ process.on('uncaughtException', (err) => {
 const isDaemon = process.argv.includes('--daemon');
 
 if (IS_AGY && isDaemon) {
-  await startControlServer();
-  await connect(state.conversationId);
+  await connect();
 } else {
   if (IS_AGY && process.env.CLAUDE_BRIDGE_CONTROL !== '0') {
-    startControlServer().catch((err) => log('Control socket warning:', err.message));
+    hostPromise.then(async (h) => {
+      if (!h.conversationId) return; // Metadata on the first tool call can bind it later.
+      bindSession(h.conversationId);
+      await startControlServer();
+    }).catch((err) => log('Control socket warning:', err.message));
   }
   createMcpServer({
     name: 'claude-bridge',

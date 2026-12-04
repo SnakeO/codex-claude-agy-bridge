@@ -1,15 +1,24 @@
 {
   "name": "claude-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Two-way chat between Codex or Antigravity (agy) and the Claude Code sessions running on your computer.",
   "author": {
     "name": "Jacob Chapa",
     "url": "https://github.com/SnakeO"
   },
-  "homepage": "https://github.com/SnakeO/codex-claude-agy-bridge",
-  "repository": "https://github.com/SnakeO/codex-claude-agy-bridge",
+  "homepage": "https://github.com/lucaskemper/codex-claude-agy-bridge",
+  "repository": "https://github.com/lucaskemper/codex-claude-agy-bridge",
   "license": "MIT",
-  "keywords": ["claude", "claude-code", "codex", "antigravity", "agy", "agents", "messaging", "mcp"],
+  "keywords": [
+    "claude",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "agy",
+    "agents",
+    "messaging",
+    "mcp"
+  ],
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
@@ -18,8 +27,11 @@
     "longDescription": "Lets Codex and Antigravity (agy) find the Claude Code sessions running on this computer, send them messages, and receive their replies as new turns. It uses Claude Code's local peer messaging, so a Claude session can also message Codex or Antigravity with SendMessage.",
     "developerName": "Jacob Chapa",
     "category": "Developer Tools",
-    "capabilities": ["Read", "Write"],
-    "websiteURL": "https://github.com/SnakeO/codex-claude-agy-bridge",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/lucaskemper/codex-claude-agy-bridge",
     "defaultPrompt": [
       "List the Claude Code sessions on this computer",
       "Ask Claude Code to review my latest change"

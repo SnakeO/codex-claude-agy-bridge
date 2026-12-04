@@ -10,13 +10,13 @@ const SERVER = new URL('../plugins/claude-bridge/server/index.mjs', import.meta.
 const THREAD = '0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
 
 /** The MCP server as Codex runs it, with a fake Claude Code session and a stub `codex` binary. */
-async function startServer(t) {
-  const config = tempDir(t);
-  const socks = tempDir(t, 'ccs-');
-  const codexHome = tempDir(t);
+async function startServer(t, { reuse, push = '1' } = {}) {
+  const config = reuse?.config || tempDir(t);
+  const socks = reuse?.socks || tempDir(t, 'ccs-');
+  const codexHome = reuse?.codexHome || tempDir(t);
   const registry = path.join(config, 'sessions');
 
-  const claude = await fakeClaude(t, path.join(socks, `${process.pid}.sock`));
+  const claude = reuse?.claude || await fakeClaude(t, path.join(socks, `${process.pid}.sock`));
   writeRecord(registry, {
     pid: process.pid,
     procStart: await readProcStart(process.pid),
@@ -38,7 +38,7 @@ async function startServer(t) {
   fs.writeFileSync(stub, `#!${process.execPath}\nrequire('fs').appendFileSync(${JSON.stringify(queued)}, JSON.stringify(process.argv.slice(2)) + '\\n');\n`, { mode: 0o755 });
 
   const child = spawn(process.execPath, [SERVER], {
-    env: { PATH: process.env.PATH, HOME: process.env.HOME, CLAUDE_CONFIG_DIR: config, CLAUDE_BRIDGE_SOCKET_DIR: socks, CODEX_HOME: codexHome, CODEX_CLI_PATH: stub },
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, CLAUDE_BRIDGE_HOST: 'codex', CLAUDE_CONFIG_DIR: config, CLAUDE_BRIDGE_SOCKET_DIR: socks, CLAUDE_BRIDGE_PUSH: push, CODEX_HOME: codexHome, CODEX_CLI_PATH: stub },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const exited = new Promise((r) => child.on('exit', (code, signal) => r({ code, signal })));
@@ -72,7 +72,7 @@ async function startServer(t) {
     const file = path.join(registry, `${child.pid}.json`);
     return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : undefined;
   };
-  return { child, exited, request, call, claude, queuedCalls, record, registry, socks };
+  return { child, exited, request, call, claude, queuedCalls, record, registry, socks, config, codexHome };
 }
 
 test('end to end: list, send, pushed reply, waiting read, cleanup', async (t) => {
@@ -106,6 +106,8 @@ test('end to end: list, send, pushed reply, waiting read, cleanup', async (t) =>
   const [queued] = await waitFor(() => s.queuedCalls().length && s.queuedCalls(), { what: 'codex queue call', timeoutMs: 20_000 });
   assert.deepEqual(queued.slice(0, 4), ['queue', '--thread', THREAD, '--message']);
   assert.match(queued[4], /^\[Message from Claude Code session "fake-claude"[^\n]*\]\nLGTM, one nit\.\n/);
+  await waitFor(() => JSON.parse(fs.readFileSync(path.join(s.config, 'bridge-inbox', `codex-${THREAD}.json`), 'utf8')).messages.length === 0,
+    { what: 'host queue completion committed' });
 
   const afterPush = await s.call('read_claude_messages');
   assert.match(afterPush.content[0].text, /No new messages[\s\S]*1 message was pushed into this Codex thread/);
@@ -115,7 +117,7 @@ test('end to end: list, send, pushed reply, waiting read, cleanup', async (t) =>
   await new Promise((r) => setTimeout(r, 200));
   await writeLines(bridgeSocket, [claudeFrame({ from: socketAddress(s.claude.socketPath), fromName: 'fake-claude', text: 'Second thought.' })]);
   const read = await reading;
-  assert.match(read.content[0].text, /1 new message from Claude Code:\n\nFrom "fake-claude" at [\d:]+ \(reply with send_to_claude, to: "fake-claude"\):\nSecond thought\./);
+  assert.match(read.content[0].text, /1 new message from Claude Code:\n\nFrom "fake-claude" at [\d:]+ \(reply with send_to_claude, to: "uds:[^"]+"\):\nSecond thought\./);
   await new Promise((r) => setTimeout(r, 800));
   assert.equal(s.queuedCalls().length, 1);
 
@@ -150,4 +152,55 @@ test('SIGTERM removes the socket and registry record', async (t) => {
   await s.exited;
   assert.equal(s.record(), undefined);
   assert.equal(fs.existsSync(socket), false);
+});
+
+test('missing and conflicting Codex identity cannot register or redirect a bridge', async (t) => {
+  const s = await startServer(t, { push: '0' });
+  const missing = await s.request('tools/call', { name: 'list_claude_sessions', arguments: {} });
+  assert.equal(missing.result.isError, true);
+  assert.match(missing.result.content[0].text, /exact Codex thread/);
+  assert.equal(s.record(), undefined);
+  await s.call('list_claude_sessions');
+  const before = s.record();
+  const wrong = await s.request('tools/call', {
+    name: 'send_to_claude', arguments: { to: 'fake-claude', message: 'must not send' },
+    _meta: { threadId: '0190a1b2-0000-0000-0000-000000000000' },
+  });
+  assert.equal(wrong.result.isError, true);
+  assert.match(wrong.result.content[0].text, /different session/);
+  assert.equal(s.claude.frames.length, 0);
+  assert.equal(s.record().name, before.name);
+  const valid = await s.call('send_to_claude', { to: 'fake-claude', message: 'right session' });
+  assert.match(valid.content[0].text, /^Delivered/);
+});
+
+test('accepted unread replies survive SIGKILL and duplicate retransmission after restart', async (t) => {
+  const first = await startServer(t, { push: '0' });
+  await first.call('list_claude_sessions');
+  const frame = claudeFrame({ from: socketAddress(first.claude.socketPath), fromName: 'fake-claude', text: 'durable-recovery-marker', msgId: 'durable-message-1' });
+  await writeLines(first.record().messagingSocketPath, [frame]);
+  const stateFile = path.join(first.config, 'bridge-inbox', `codex-${THREAD}.json`);
+  await waitFor(() => fs.existsSync(stateFile) && fs.readFileSync(stateFile, 'utf8').includes('durable-recovery-marker'), { what: 'durable acceptance' });
+  first.child.kill('SIGKILL');
+  await first.exited;
+  const second = await startServer(t, { reuse: first, push: '0' });
+  await second.call('list_claude_sessions');
+  const recovered = await second.call('read_claude_messages');
+  assert.match(recovered.content[0].text, /1 new message[\s\S]*durable-recovery-marker/);
+  await writeLines(second.record().messagingSocketPath, [frame]);
+  const duplicate = await second.call('read_claude_messages');
+  assert.match(duplicate.content[0].text, /No new messages/);
+  assert.equal(second.queuedCalls().length, 0);
+});
+
+test('another process cannot consume an inbox already owned by a live bridge', async (t) => {
+  const first = await startServer(t, { push: '0' });
+  await first.call('list_claude_sessions');
+  const second = await startServer(t, { reuse: first, push: '0' });
+  const refused = await second.call('list_claude_sessions');
+  assert.equal(refused.isError, true);
+  assert.equal(second.record(), undefined);
+  const reply = claudeFrame({ from: socketAddress(first.claude.socketPath), fromName: 'fake-claude', text: 'still-first-owner' });
+  await writeLines(first.record().messagingSocketPath, [reply]);
+  assert.match((await first.call('read_claude_messages')).content[0].text, /still-first-owner/);
 });

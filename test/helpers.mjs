@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 
 /** A fresh temp folder, short enough for Unix socket paths (about 104 bytes max). */
 export function tempDir(t, prefix = 'ccb-') {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(process.platform === 'darwin' ? '/tmp' : os.tmpdir(), prefix)));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -31,7 +31,8 @@ export async function deadPid() {
 
 /**
  * A stand-in for a Claude Code session: listens on `socketPath` and records every frame it gets.
- * `onFrame(frame)` can answer by returning lines to write to the sender's `from` socket.
+ * By default user messages get a correlated delivered receipt. Supply `onFrame(frame)`
+ * to override this (including `() => undefined` to simulate no acknowledgement).
  */
 export async function fakeClaude(t, socketPath, onFrame) {
   const frames = [];
@@ -45,13 +46,20 @@ export async function fakeClaude(t, socketPath, onFrame) {
         const frame = JSON.parse(buffer.slice(0, i));
         buffer = buffer.slice(i + 1);
         frames.push(frame);
-        const answer = onFrame?.(frame);
-        if (answer) writeLines(decodeURIComponent(frame.from.slice(4)), answer);
+        const answer = onFrame ? onFrame(frame) : frame.type === 'user'
+          ? [{ type: 'control', action: 'peer_message_status', status: 'delivered', orig_msg_id: frame.msg_id }]
+          : undefined;
+        if (answer && typeof frame.from === 'string' && frame.from.startsWith('uds:')) {
+          // The sender may shut down during fixture teardown. A missing receipt is
+          // still observable in send()'s status, without an unhandled background error.
+          void writeLines(decodeURIComponent(frame.from.slice(4)), answer).catch(() => {});
+        }
       }
     });
     conn.on('error', () => {});
   });
   await new Promise((r) => server.listen(socketPath, r));
+  fs.chmodSync(socketPath, 0o600);
   t.after(() => server.close());
   return { frames, socketPath };
 }
@@ -82,5 +90,5 @@ export function claudeFrame({ from, fromName, text, msgId = 'm-' + Math.random()
 
 export function writeRecord(registryDir, record) {
   fs.mkdirSync(registryDir, { recursive: true });
-  fs.writeFileSync(path.join(registryDir, `${record.pid}.json`), JSON.stringify(record));
+  fs.writeFileSync(path.join(registryDir, `${record.pid}.json`), JSON.stringify(record), { mode: 0o600 });
 }

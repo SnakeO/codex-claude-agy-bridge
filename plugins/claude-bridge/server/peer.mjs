@@ -23,10 +23,13 @@ const execFileAsync = promisify(execFile);
 const SEND_TIMEOUT_MS = 5000;
 /** Claude Code's own client half-closes this long after writing. */
 const HALF_CLOSE_DELAY_MS = 150;
-/** How long send() waits for a held/refused status before calling a message delivered. */
+/** How long send() waits for a receipt before reporting delivery as unconfirmed. */
 const STATUS_WAIT_MS = 1500;
 /** Larger than Claude Code's 1 MiB per-message limit, so a valid frame always fits. */
 const MAX_INBOUND_BUFFER = 2 * 1024 * 1024;
+const MAX_CONNECTIONS = 64;
+const MAX_PENDING_SENDS = 200;
+const MAX_RECORD_BYTES = 64 * 1024;
 /** Where Claude Code puts its sockets when no live session says otherwise. */
 const DEFAULT_SOCKET_DIR = '/tmp/cc-socks';
 const WRAPPER_TAG = 'cross-session-message';
@@ -61,10 +64,15 @@ export function socketAddress(socketPath) {
 export function socketPathOf(address) {
   if (typeof address !== 'string' || !address.startsWith('uds:')) return undefined;
   try {
-    return decodeURIComponent(address.slice(4));
+    const decoded = decodeURIComponent(address.slice(4));
+    return validSocketPath(decoded) ? path.normalize(decoded) : undefined;
   } catch {
     return undefined;
   }
+}
+
+function validSocketPath(value) {
+  return typeof value === 'string' && path.isAbsolute(value) && !value.includes('\0');
 }
 
 /** Wrap a body the way Claude Code wraps cross-session messages. */
@@ -119,10 +127,13 @@ export function parseFrameLine(line) {
     const content = frame.message?.content;
     if (typeof content !== 'string') return null;
     const wrapped = parseWrapper(content);
+    if (wrapped?.from && typeof frame.from === 'string' && wrapped.from !== frame.from) return null;
+    if (frame.msg_id !== undefined && (typeof frame.msg_id !== 'string' || !frame.msg_id || frame.msg_id.length > 256)) return null;
     const from = wrapped?.from ?? (typeof frame.from === 'string' ? frame.from : 'unknown');
     return {
       kind: 'message',
       message: {
+        ...(frame.msg_id && { id: frame.msg_id }),
         from,
         ...(wrapped?.fromName && { fromName: wrapped.fromName }),
         text: wrapped ? wrapped.body : content,
@@ -130,7 +141,7 @@ export function parseFrameLine(line) {
     };
   }
 
-  if (frame.type === 'control' && frame.action === 'peer_message_status' && typeof frame.status === 'string') {
+  if (frame.type === 'control' && frame.action === 'peer_message_status' && typeof frame.status === 'string' && frame.status.length <= 64) {
     return {
       kind: 'status',
       status: {
@@ -156,14 +167,21 @@ export function registryDirFor(env = process.env) {
 export function readRecords(registryDir) {
   let files;
   try {
+    checkDirectory(registryDir);
     files = fs.readdirSync(registryDir).filter((f) => /^\d+\.json$/.test(f));
   } catch {
     return [];
   }
   return files.flatMap((file) => {
     try {
-      const record = JSON.parse(fs.readFileSync(path.join(registryDir, file), 'utf8'));
-      return record && Number.isInteger(record.pid) && typeof record.messagingSocketPath === 'string' ? [record] : [];
+      const filePath = path.join(registryDir, file);
+      const stat = fs.lstatSync(filePath);
+      if (!stat.isFile() || stat.size > MAX_RECORD_BYTES || !ownedByUs(stat) || (stat.mode & 0o022)) return [];
+      const record = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      return record && Number.isSafeInteger(record.pid) && record.pid > 0 && file === `${record.pid}.json` &&
+        validSocketPath(record.messagingSocketPath) &&
+        (record.procStart === undefined || (typeof record.procStart === 'string' && record.procStart.length > 0)) &&
+        (record.pidDomain === undefined || typeof record.pidDomain === 'string') ? [record] : [];
     } catch {
       return []; // torn or foreign file
     }
@@ -257,16 +275,19 @@ const sameStart = (a, b) => a.replace(/\s+/g, ' ') === b.replace(/\s+/g, ' ');
  * record has a `procStart`, that pid started at the recorded time (so a reused pid doesn't count).
  * `claude` is true for Claude Code sessions (records with a `kind`); other peers are bridges and scripts.
  */
-export async function listSessions({ env = process.env, platform = process.platform, excludePid, readStarts = readProcStarts } = {}) {
-  const records = readRecords(registryDirFor(env)).filter((r) => r.pid !== excludePid && pidAlive(r.pid));
+export async function listSessions({ env = process.env, platform = process.platform, excludePid, readStarts = readProcStarts, pidDomain } = {}) {
+  const domain = pidDomain ?? await readPidDomain(platform);
+  const records = readRecords(registryDirFor(env)).filter((r) =>
+    r.pid !== excludePid && pidAlive(r.pid) && (r.pidDomain === undefined || r.pidDomain === domain)
+  );
   let starts;
   try {
     starts = await readStarts(records.map((r) => r.pid), platform);
   } catch {
-    starts = undefined; // can't check start times, so trust the pids
+    starts = new Map(); // A reused PID must not silently become another session.
   }
   return records
-    .filter((r) => !starts || typeof r.procStart !== 'string' || (starts.has(r.pid) && sameStart(starts.get(r.pid), r.procStart)))
+    .filter((r) => typeof r.procStart !== 'string' || (starts.has(r.pid) && typeof starts.get(r.pid) === 'string' && sameStart(starts.get(r.pid), r.procStart)))
     .map((r) => ({
       pid: r.pid,
       name: typeof r.name === 'string' ? r.name : undefined,
@@ -283,8 +304,8 @@ export async function listSessions({ env = process.env, platform = process.platf
 }
 
 /**
- * The session `to` names: a `uds:` address, or a registered name. A name shared by several
- * sessions resolves to the Claude Code session if exactly one has it, else it's an error.
+ * The session `to` names: an absolute `uds:` address, or a unique registered name.
+ * Duplicate names never select an arbitrary process, even if only one is Claude Code.
  */
 export function resolveTarget(to, sessions) {
   const target = String(to ?? '').trim();
@@ -292,12 +313,12 @@ export function resolveTarget(to, sessions) {
   if (socketPath) {
     return sessions.find((s) => s.socketPath === socketPath) ?? { socketPath, address: target, claude: false };
   }
+  if (target.startsWith('uds:')) throw new Error('Invalid Unix socket address: use an absolute path without NUL bytes.');
   const named = sessions.filter((s) => s.name === target);
-  const claude = named.filter((s) => s.claude);
-  if (claude.length === 1 || (claude.length === 0 && named.length > 0)) return claude[0] ?? named[0];
-  if (claude.length > 1) {
-    const choices = claude.map((s) => `${s.address} (pid ${s.pid}, ${s.cwd ?? 'unknown folder'})`).join('; ');
-    throw new Error(`Several Claude Code sessions are named "${target}". Send to one of their addresses instead: ${choices}`);
+  if (named.length === 1) return named[0];
+  if (named.length > 1) {
+    const choices = named.map((s) => `${s.address} (pid ${s.pid}, ${s.cwd ?? 'unknown folder'})`).join('; ');
+    throw new Error(`Several sessions are named "${target}". Send to one of their addresses instead: ${choices}`);
   }
   const live = sessions.filter((s) => s.claude && s.name).map((s) => `"${s.name}"`);
   throw new Error(
@@ -339,22 +360,66 @@ export function socketDirFor(sessions) {
 // ---------------------------------------------------------------------------
 
 function writeFileAtomic(file, data) {
-  const tmp = `${file}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, data, { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.tmp.${process.pid}.${randomUUID()}`;
+  try {
+    fs.writeFileSync(tmp, data, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+function ownedByUs(stat) {
+  return typeof process.getuid !== 'function' || stat.uid === process.getuid();
+}
+
+/** Unix socket access is a same-user boundary; this does not authenticate other code run by that user. */
+function checkDirectory(dir, create = false) {
+  if (!path.isAbsolute(dir)) throw new Error(`Socket and registry directories must be absolute: ${dir}`);
+  if (create) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(dir);
+  if (!stat.isDirectory() || !ownedByUs(stat) || (stat.mode & 0o022)) {
+    throw new Error(`Unsafe directory ${dir}: it must be owned by this user and not writable by other users.`);
+  }
+}
+
+function checkSocket(socketPath) {
+  if (!validSocketPath(socketPath)) throw new Error('Invalid Unix socket path.');
+  checkDirectory(path.dirname(socketPath));
+  const stat = fs.lstatSync(socketPath);
+  if (!stat.isSocket() || !ownedByUs(stat) || (stat.mode & 0o022)) {
+    throw new Error(`Unsafe Unix socket ${socketPath}: expected a socket owned by this user, without other-user write access.`);
+  }
+  return stat;
+}
+
+function removeOwnedFile(file, createdStat) {
+  try {
+    const current = fs.lstatSync(file);
+    if (createdStat && current.dev === createdStat.dev && current.ino === createdStat.ino) fs.unlinkSync(file);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
 }
 
 /** Resolve whether something is accepting connections on a socket path. */
 function isSocketLive(socketPath) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const probe = net.createConnection(socketPath);
-    const done = (live) => {
+    let finished = false;
+    const done = (live, err) => {
+      if (finished) return;
+      finished = true;
       probe.destroy();
-      resolve(live);
+      if (err) reject(err);
+      else resolve(live);
     };
     probe.once('connect', () => done(true));
-    probe.once('error', () => done(false));
-    probe.setTimeout(250, () => done(false));
+    probe.once('error', (err) => {
+      if (err.code === 'ECONNREFUSED' || err.code === 'ENOENT') done(false);
+      else done(undefined, new Error(`Cannot establish whether ${socketPath} is stale: ${err.message}`));
+    });
+    probe.setTimeout(250, () => done(undefined, new Error(`Cannot establish whether ${socketPath} is stale: connection timed out.`)));
   });
 }
 
@@ -368,25 +433,62 @@ function listen(server, socketPath) {
   });
 }
 
-/** Write one frame to a session's socket and half-close, as Claude Code's own client does. */
-function writeFrame(socketPath, frame) {
+/**
+ * Flush one frame and half-close, as Claude Code's own client does. Delivery receipts
+ * arrive on our listening socket, so peer EOF is not part of write completion. Once
+ * any write was attempted, a transport failure cannot prove the message was rejected.
+ */
+function writeFrame(socketPath, frame, outgoing) {
   return new Promise((resolve, reject) => {
+    checkSocket(socketPath);
     const conn = net.createConnection(socketPath);
-    let failed = false;
-    const fail = (message) => {
-      if (failed) return;
-      failed = true;
+    outgoing?.add(conn);
+    conn.once('close', () => outgoing?.delete(conn));
+    let settled = false;
+    let writeAttempted = false;
+    let halfClose;
+    const settle = (error) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      clearTimeout(halfClose);
       conn.destroy();
-      reject(new Error(message));
+      if (error) reject(error);
+      else resolve();
     };
-    const timer = setTimeout(() => fail('Timed out sending to the session.'), SEND_TIMEOUT_MS);
-    conn.on('connect', () => conn.write(frame, () => setTimeout(() => conn.end(), HALF_CLOSE_DELAY_MS)));
-    conn.on('error', (err) => fail(`Could not reach the session: ${err.message}`));
+    const fail = (detail) => {
+      const error = new Error(writeAttempted
+        ? `Transport failed after a write attempt: ${detail}`
+        : `Could not reach the session: ${detail}`);
+      error.deliveryUncertain = writeAttempted;
+      settle(error);
+    };
+    const timer = setTimeout(() => fail('connection timed out'), SEND_TIMEOUT_MS);
+    conn.on('connect', () => {
+      if (settled) return;
+      writeAttempted = true;
+      try {
+        conn.write(frame, (err) => {
+          if (err) return fail(err.message);
+          if (settled) return;
+          halfClose = setTimeout(() => {
+            if (settled) return;
+            // The callback establishes local write-side completion, not acceptance.
+            // Destroy our remaining read side even if the recipient keeps its side open.
+            try {
+              conn.end((err) => err ? fail(err.message) : settle());
+            } catch (err) {
+              fail(err.message);
+            }
+          }, HALF_CLOSE_DELAY_MS);
+        });
+      } catch (err) {
+        fail(err.message);
+      }
+    });
+    conn.on('error', (err) => fail(err.message));
     conn.on('close', () => {
-      if (failed) return;
-      clearTimeout(timer);
-      resolve();
+      if (!settled) fail('connection closed before local write-side completion');
     });
     conn.resume();
   });
@@ -409,11 +511,24 @@ export async function createPeer(opts) {
   if (platform !== 'darwin' && platform !== 'linux') {
     throw new Error(`Claude Code peer messaging isn't supported on ${platform} yet (macOS and Linux only).`);
   }
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('Invalid peer PID.');
 
-  const sessionsNow = () => listSessions({ env, platform, excludePid: pid, readStarts });
+  let procStart;
+  let pidDomain;
+  try {
+    procStart = await (opts.readProcStart ?? ((p) => readProcStart(p, platform)))(pid);
+    if (!procStart) throw new Error('empty process start time');
+    pidDomain = await (opts.readPidDomain ?? (() => readPidDomain(platform)))();
+  } catch (err) {
+    throw new Error(`Could not read this process's identity: ${err.message}`);
+  }
+
+  const sessionsNow = () => listSessions({ env, platform, excludePid: pid, readStarts, pidDomain });
   const registryDir = registryDirFor(env);
   const registryFile = path.join(registryDir, `${pid}.json`);
-  const socketDir = opts.socketDir ?? env.CLAUDE_BRIDGE_SOCKET_DIR ?? socketDirFor(await sessionsNow());
+  const configuredSocketDir = opts.socketDir ?? env.CLAUDE_BRIDGE_SOCKET_DIR ?? socketDirFor(await sessionsNow());
+  if (!path.isAbsolute(configuredSocketDir)) throw new Error('The socket directory must be an absolute path.');
+  const socketDir = path.resolve(configuredSocketDir);
   const socketPath = path.join(socketDir, `${pid}.sock`);
   const from = socketAddress(socketPath);
 
@@ -423,66 +538,112 @@ export async function createPeer(opts) {
   let closed = false;
   /** msg_id -> resolver of the send() waiting for its delivery status */
   const pendingStatus = new Map();
+  const activeSends = new Set();
   /** msg_id -> who it went to, so a late status can say which message it's about */
   const sentTo = new Map();
+  const connections = new Set();
+  const outgoing = new Set();
+  let receiptWrites = 0;
+  const reportError = (err) => {
+    try { opts.onError?.(err); } catch { /* diagnostics must not crash peer delivery */ }
+  };
+
+  const receipt = (message, status, reason) => {
+    const targetPath = socketPathOf(message.from);
+    // Claude uses the sender's socket for receipts. Never reflect frames to an arbitrary
+    // service: reply only inside the native socket directory, and never to ourselves.
+    if (!message.id || !targetPath || path.dirname(targetPath) !== socketDir || targetPath === socketPath || closed || receiptWrites >= MAX_PENDING_SENDS) return;
+    const frame = JSON.stringify({ type: 'control', action: 'peer_message_status', orig_msg_id: message.id, status, reason }) + '\n';
+    receiptWrites++;
+    void writeFrame(targetPath, frame, outgoing).catch(() => {}).finally(() => receiptWrites--);
+  };
 
   const handleLine = (line) => {
-    if (!line.trim()) return;
+    if (closed || !line.trim()) return;
     const parsed = parseFrameLine(line);
     if (parsed?.kind === 'message') {
-      opts.onMessage?.({ id: randomUUID(), ...parsed.message, ts: Date.now() });
+      try {
+        if (!opts.onMessage) throw new Error('No inbox is attached.');
+        const accepted = opts.onMessage({ id: randomUUID(), ...parsed.message, ts: Date.now() });
+        if (typeof accepted?.then === 'function') {
+          // Do not let an accidentally asynchronous callback produce an unhandled rejection.
+          Promise.resolve(accepted).catch(() => {});
+          throw new Error('Inbox persistence must complete synchronously.');
+        }
+        receipt(parsed.message, 'delivered', 'accepted by the bridge inbox; host consumption is not confirmed');
+      } catch (err) {
+        receipt(parsed.message, 'refused', 'the bridge inbox could not accept this message');
+        reportError(err);
+      }
     } else if (parsed?.kind === 'status') {
       const { origMsgId } = parsed.status;
-      const waiting = origMsgId && pendingStatus.get(origMsgId);
-      if (waiting) waiting(parsed.status);
-      else opts.onStatus?.({ ...parsed.status, ...(origMsgId && sentTo.has(origMsgId) && { to: sentTo.get(origMsgId) }) });
+      // A status without a known correlation ID is not evidence about anything we sent.
+      if (!origMsgId || !sentTo.has(origMsgId)) return;
+      const waiting = pendingStatus.get(origMsgId);
+      if (waiting) {
+        pendingStatus.delete(origMsgId);
+        waiting(parsed.status);
+      }
+      else {
+        try {
+          opts.onStatus?.({ ...parsed.status, to: sentTo.get(origMsgId) });
+        } catch (err) {
+          reportError(err);
+        }
+      }
     }
   };
 
   const server = net.createServer((conn) => {
+    if (closed || connections.size >= MAX_CONNECTIONS) {
+      conn.destroy();
+      return;
+    }
+    connections.add(conn);
+    conn.once('close', () => connections.delete(conn));
+    conn.setTimeout(SEND_TIMEOUT_MS, () => conn.destroy());
     let buffer = '';
+    let bytes = 0;
+    let frames = 0;
     conn.setEncoding('utf8');
     conn.on('data', (chunk) => {
+      bytes += Buffer.byteLength(chunk, 'utf8');
       buffer += chunk;
-      if (buffer.length > MAX_INBOUND_BUFFER) {
+      if (bytes > MAX_INBOUND_BUFFER) {
         conn.destroy();
         return;
       }
       let newline;
       while (!conn.destroyed && (newline = buffer.indexOf('\n')) !== -1) {
+        if (++frames > 64) {
+          conn.destroy();
+          return;
+        }
         handleLine(buffer.slice(0, newline));
         buffer = buffer.slice(newline + 1);
       }
     });
     conn.on('end', () => {
-      if (!conn.destroyed) handleLine(buffer);
+      if (!conn.destroyed && frames < 64) handleLine(buffer);
       conn.end();
     });
     conn.on('error', () => {});
   });
 
-  fs.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+  checkDirectory(socketDir, true);
+  checkDirectory(registryDir, true);
   if (fs.existsSync(socketPath)) {
+    const oldSocket = checkSocket(socketPath);
     if (await isSocketLive(socketPath)) throw new Error(`Another process is already listening on ${socketPath}.`);
-    fs.unlinkSync(socketPath);
+    removeOwnedFile(socketPath, oldSocket);
   }
   await listen(server, socketPath);
   fs.chmodSync(socketPath, 0o600);
-
-  const removeSocket = () => fs.rmSync(socketPath, { force: true });
-  let procStart;
-  let pidDomain;
-  try {
-    procStart = await (opts.readProcStart ?? ((p) => readProcStart(p, platform)))(pid);
-    if (!procStart) throw new Error('empty process start time');
-    pidDomain = await (opts.readPidDomain ?? (() => readPidDomain(platform)))();
-  } catch (err) {
-    server.close();
-    removeSocket();
-    throw new Error(`Could not read this process's start time: ${err.message}`);
-  }
+  const socketStat = fs.lstatSync(socketPath);
+  const removeSocket = () => removeOwnedFile(socketPath, socketStat);
 
   const startedAt = Date.now();
+  let registryStat;
   const writeRecord = () => {
     const now = Date.now();
     // No `kind`: Claude Code's resume logic treats interactive/bg entries as open sessions in `cwd`
@@ -507,10 +668,10 @@ export async function createPeer(opts) {
         statusUpdatedAt: now,
       })
     );
+    registryStat = fs.lstatSync(registryFile);
   };
 
   try {
-    fs.mkdirSync(registryDir, { recursive: true, mode: 0o700 });
     writeRecord();
   } catch (err) {
     server.close();
@@ -534,27 +695,54 @@ export async function createPeer(opts) {
 
     /**
      * Send `text` to the session `to` names. Resolves to {msgId, target, status, reason?}, where
-     * status is "delivered" unless the session reported "held", "refused" or the like in time.
+     * "delivered" always requires an explicit correlated receipt. Silence is "unconfirmed",
+     * because a flushed socket write does not establish acceptance or host consumption.
      */
     async send(to, text) {
       if (closed) throw new Error('The bridge is shut down.');
       const target = resolveTarget(to, await sessionsNow());
+      if (closed) throw new Error('The bridge is shut down.');
       if (target.socketPath === socketPath) throw new Error('That address is this bridge itself.');
+      if (typeof text !== 'string' || !text.trim()) throw new Error('The message is empty.');
+      if (activeSends.size >= MAX_PENDING_SENDS) throw new Error('Too many messages are awaiting delivery receipts.');
       const msgId = randomUUID();
+      const frame = encodeFrame(from, name, text, msgId);
+      if (Buffer.byteLength(frame, 'utf8') > 1024 * 1024) throw new Error('The encoded message exceeds the 1 MiB limit.');
+      activeSends.add(msgId);
       const status = new Promise((resolve) => pendingStatus.set(msgId, resolve));
       sentTo.set(msgId, target.name ?? target.address);
-      if (sentTo.size > 200) sentTo.delete(sentTo.keys().next().value);
+      // Never evict a message with an active waiter, even when sends overlap.
+      for (const id of sentTo.keys()) {
+        if (sentTo.size <= 400) break;
+        if (!activeSends.has(id)) sentTo.delete(id);
+      }
+      let statusTimer;
+      let transportError;
       try {
-        await writeFrame(target.socketPath, encodeFrame(from, name, text, msgId));
-        const reported = await Promise.race([status, new Promise((r) => setTimeout(r, statusWaitMs, null))]);
+        try {
+          await writeFrame(target.socketPath, frame, outgoing);
+        } catch (err) {
+          if (!err.deliveryUncertain) throw err;
+          transportError = err;
+        }
+        // A correlated receipt remains authoritative even if this write's socket reset.
+        // Preserve sentTo after uncertainty so a later receipt still becomes a notice.
+        const reported = await Promise.race([status, new Promise((r) => { statusTimer = setTimeout(r, statusWaitMs, null); })]);
         return {
           msgId,
           target,
-          status: reported?.status ?? 'delivered',
-          ...(reported?.reason && { reason: reported.reason }),
+          status: reported?.status ?? 'unconfirmed',
+          reason: reported?.reason ?? (reported ? undefined : transportError
+            ? `${transportError.message}; delivery may have occurred but no receipt arrived; do not automatically resend`
+            : 'written to the socket, but no delivery receipt arrived; do not automatically resend'),
         };
+      } catch (err) {
+        sentTo.delete(msgId);
+        throw err;
       } finally {
+        clearTimeout(statusTimer);
         pendingStatus.delete(msgId);
+        activeSends.delete(msgId);
       }
     },
 
@@ -562,9 +750,12 @@ export async function createPeer(opts) {
     close() {
       if (closed) return;
       closed = true;
+      for (const resolve of pendingStatus.values()) resolve({ status: 'unconfirmed', reason: 'bridge shut down before receipt was confirmed' });
+      for (const conn of connections) conn.destroy();
+      for (const conn of outgoing) conn.destroy();
       server.close();
       removeSocket();
-      fs.rmSync(registryFile, { force: true });
+      removeOwnedFile(registryFile, registryStat);
     },
   };
 }
